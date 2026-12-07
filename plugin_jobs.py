@@ -13,8 +13,9 @@ import httpx
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from cinejoy_extractor import extract_cinejoy_stream
 from fingerprints import offset_cache_key, video_source_fingerprint
-from movy_extractor import MOVY_UA, extract_movy_stream
+from movy_extractor import MOVY_UA, extract_movy_stream, get_warp_proxy
 from offset_engine import OffsetEngine
 from security import resolves_publicly, valid_public_url
 from vx_extractor import resolve_vx_tracks
@@ -221,8 +222,8 @@ async def create_jobs(request: Request):
                 # Autonomous placeholder for Movy/DualSync jobs without pre-existing 1080p renditions
                 valid_renditions = [{
                     "resolution": 1080,
-                    "url": "https://www.movy.sx/",
-                    "headers": {"User-Agent": MOVY_UA, "Referer": "https://www.movy.sx/"},
+                    "url": "https://www.racz.to/",
+                    "headers": {"User-Agent": MOVY_UA, "Referer": "https://www.racz.to/"},
                 }]
 
             if not valid_renditions:
@@ -625,15 +626,41 @@ async def _execute_job(job: dict, stage_callback, report_callback, tag: str = "w
 
     # Autonomous Movy / DualSync (Vidfast/Vidcore/Vidup) stream extraction via WARP proxy to bypass client IP-lock
     prov_lower = str(job.get("provider") or "").lower()
+    is_cinejoy_job = (
+        prov_lower == "cinejoy"
+        or any(
+            any(k in str(r.get("url") or "").lower() for k in ("lightspeed.st", "cinejoy"))
+            for r in job.get("renditions") or []
+        )
+    )
     is_goldenkite_job = (
         prov_lower.startswith("movy")
         or prov_lower in ("vidfast", "vidcore", "vidup", "dualsync")
         or any(
-            any(k in str(r.get("url") or "").lower() for k in ("goldenkite", "vividstone", "zenoak", "mildtrail", "wecollege"))
+            any(k in str(r.get("url") or "").lower() for k in ("goldenkite", "vividstone", "zenoak", "mildtrail", "wecollege", "racz.to", "movy.sx", "vidy.st"))
             for r in job.get("renditions") or []
         )
     )
-    if is_goldenkite_job:
+    if is_cinejoy_job:
+        try:
+            fresh_renditions = await extract_cinejoy_stream(job["media_key"], preferred_server=job.get("server"))
+            if fresh_renditions:
+                job["renditions"] = fresh_renditions
+                if fresh_renditions[0].get("server"):
+                    job["server"] = fresh_renditions[0]["server"]
+                print(f"[{tag}] Cinejoy extraction retrieved {len(fresh_renditions)} fresh rendition(s) for {job['media_key']}")
+                if _db_path:
+                    try:
+                        with _connect_db() as conn:
+                            conn.execute(
+                                "UPDATE plugin_jobs SET renditions = ?, server = ? WHERE job_key = ?",
+                                (json.dumps(fresh_renditions), job["server"], job.get("job_key", "")),
+                            )
+                    except Exception as db_err:
+                        print(f"[{tag}] Warning updating DB with fresh Cinejoy renditions: {db_err}")
+        except Exception as cinejoy_err:
+            print(f"[{tag}] Cinejoy extraction warning for {job['media_key']}: {cinejoy_err}")
+    elif is_goldenkite_job:
         try:
             fresh_renditions = await extract_movy_stream(job["media_key"], preferred_server=job.get("server"))
             if fresh_renditions:
@@ -672,7 +699,9 @@ async def _execute_job(job: dict, stage_callback, report_callback, tag: str = "w
         "provider": job["provider"],
         "server": job["server"],
         "video_url": target_rend["url"],
+        "video_audio_url": target_rend.get("audio_url") or "",
         "video_headers": target_rend.get("headers") or {},
+        "video_proxy": target_rend.get("proxy") or "",
         "audio_tracks": audio_tracks,
         "audio_source": job["audio_source"],
     }
@@ -680,7 +709,36 @@ async def _execute_job(job: dict, stage_callback, report_callback, tag: str = "w
     try:
         if not _engine:
             raise RuntimeError("OffsetEngine not initialized")
-        res = await _engine.measure(measure_payload, stage_callback=stage_callback)
+        excluded_proxies: set[str] = set()
+        res = None
+        for m_attempt in range(3):
+            try:
+                res = await _engine.measure(measure_payload, stage_callback=stage_callback)
+                break
+            except Exception as m_err:
+                if not is_goldenkite_job or "403" not in str(m_err) or m_attempt >= 2:
+                    raise
+                failed_proxy = target_rend.get("proxy") or get_warp_proxy()
+                if failed_proxy:
+                    excluded_proxies.add(failed_proxy)
+                print(f"[{tag}] 403 on {job['media_key']} via {failed_proxy}, re-extracting with next proxy (attempt {m_attempt + 2}/3)...")
+                retry_rends = await extract_movy_stream(
+                    job["media_key"],
+                    preferred_server=job.get("server"),
+                    exclude_proxies=excluded_proxies,
+                )
+                if not retry_rends:
+                    raise
+                job["renditions"] = retry_rends
+                target_rend = sorted(job["renditions"], key=lambda r: int(r.get("resolution") or 0), reverse=True)[0]
+                if target_rend.get("server"):
+                    job["server"] = target_rend["server"]
+                measure_payload["resolution"] = target_rend.get("resolution", 1080)
+                measure_payload["server"] = job["server"]
+                measure_payload["video_url"] = target_rend["url"]
+                measure_payload["video_audio_url"] = target_rend.get("audio_url") or ""
+                measure_payload["video_headers"] = target_rend.get("headers") or {}
+                measure_payload["video_proxy"] = target_rend.get("proxy") or ""
         status = res.get("status")
         offset_access = get_dual_access_token()
 
@@ -693,7 +751,12 @@ async def _execute_job(job: dict, stage_callback, report_callback, tag: str = "w
                     r_res = int(rend.get("resolution") or 1080)
                     r_headers = rend.get("headers") or {}
                     r_fp = video_source_fingerprint({"url": r_url, "provider": job["provider"], "server": job["server"]})
-                    r_vst = await _engine._media_start_time(r_url, r_headers)
+                    r_proxy = rend.get("proxy") or ""
+                    r_vst = (
+                        await _engine._media_start_time(r_url, r_headers, proxy_override=r_proxy)
+                        if r_proxy
+                        else await _engine._media_start_time(r_url, r_headers)
+                    )
 
                     rend_result = dict(res)
                     raw_offset = res.get("offset", 0.0) - res.get("video_start_time", 0.0)

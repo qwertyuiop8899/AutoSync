@@ -5,7 +5,9 @@ import httpx
 from movy_extractor import (
     MOVY_UA,
     MOVY_SITE,
+    MOVY_SITES,
     decrypt,
+    discover_movy_config,
     extract_movy_stream,
     get_warp_proxy,
     movy_headers,
@@ -95,8 +97,9 @@ def test_extract_movy_stream_movie_and_download_m3u8():
         assert target["url"].startswith("https://")
         assert ".m3u8" in target["url"]
 
-        # 2. Download m3u8 playlist via WARP with matching headers
-        async with httpx.AsyncClient(proxy=proxy, timeout=20.0, follow_redirects=True) as client:
+        # 2. Download m3u8 playlist via active rendition proxy (WARP or fallback) with matching headers
+        dl_proxy = target.get("proxy") or proxy
+        async with httpx.AsyncClient(proxy=dl_proxy, timeout=20.0, follow_redirects=True) as client:
             resp = await client.get(target["url"], headers=target["headers"])
             assert resp.status_code == 200
             assert "#EXTM3U" in resp.text
@@ -120,8 +123,9 @@ def test_extract_movy_stream_series_and_download_m3u8():
         target = renditions[0]
         assert target["resolution"] >= 1080
 
-        # 2. Download m3u8 playlist via WARP
-        async with httpx.AsyncClient(proxy=proxy, timeout=20.0, follow_redirects=True) as client:
+        # 2. Download m3u8 playlist via active rendition proxy
+        dl_proxy = target.get("proxy") or proxy
+        async with httpx.AsyncClient(proxy=dl_proxy, timeout=20.0, follow_redirects=True) as client:
             resp = await client.get(target["url"], headers=target["headers"])
             assert resp.status_code == 200
             assert "#EXTM3U" in resp.text
@@ -134,14 +138,53 @@ def test_offset_engine_movy_download():
         engine = OffsetEngine()
         assert engine._is_movy_request("https://moon.goldenkite.top/vd/test/index.m3u8")
         assert engine._is_movy_request("https://random-cdn.com/test", headers={"Referer": "https://www.movy.sx/"})
+        assert engine._is_movy_request("https://random-cdn.com/test", headers={"Referer": "https://www.racz.to/"})
 
         # Test real download through OffsetEngine._get
         renditions = await extract_movy_stream("movie:tt0816692:0:0")
         target_url = renditions[0]["url"]
         target_headers = renditions[0]["headers"]
+        target_proxy = renditions[0].get("proxy") or ""
 
-        resp = await engine._get(target_url, target_headers)
+        from offset_engine import _video_proxy_var
+        tok = _video_proxy_var.set(target_proxy)
+        try:
+            resp = await engine._get(target_url, target_headers)
+        finally:
+            _video_proxy_var.reset(tok)
         assert resp.status_code == 200
         assert "#EXTM3U" in resp.text
 
     asyncio.run(_run())
+
+
+def test_discover_movy_config_live_racz():
+    async def _run():
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            site, api = await discover_movy_config(client)
+            assert site.startswith("https://www.racz.to")
+            assert api.startswith("https://api.")
+
+    asyncio.run(_run())
+
+
+def test_discover_movy_config_skips_page_without_api(monkeypatch):
+    import movy_extractor
+
+    async def _run():
+        class _FakeClient:
+            async def get(self, url, **kw):
+                req = httpx.Request("GET", url)
+                if "racz.to" in url:
+                    return httpx.Response(200, request=req, text='<html>"https://api.newmovy.example/x"</html>')
+                return httpx.Response(200, request=req, text="<html>no api here</html>")
+
+        site, api = await discover_movy_config(
+            _FakeClient(),
+            sites=["https://www.movy.sx", "https://www.racz.to/it"],
+        )
+        assert site == "https://www.racz.to"
+        assert api == "https://api.newmovy.example"
+
+    asyncio.run(_run())
+

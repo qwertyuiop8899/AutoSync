@@ -197,3 +197,88 @@ https://example.com/seg-sample.ts
     asyncio.run(_run())
 
 
+def test_sample_audio_pcm_bounded_concurrency(tmp_path):
+    import asyncio
+    import subprocess
+    from offset_engine import OffsetEngine
+
+    async def _run():
+        seg_file = tmp_path / "seg-conc.ts"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:a", "aac", "-f", "mpegts", "-y", str(seg_file)
+        ], check=True)
+        seg_bytes = seg_file.read_bytes()
+
+        engine = OffsetEngine()
+        in_flight = 0
+        max_seen = 0
+
+        class Resp:
+            content = seg_bytes
+
+        async def _fake_get(url, headers):
+            nonlocal in_flight, max_seen
+            in_flight += 1
+            max_seen = max(max_seen, in_flight)
+            await asyncio.sleep(0.02)
+            in_flight -= 1
+            return Resp()
+
+        engine._get = _fake_get
+        seg_lines = "\n".join(
+            f"#EXTINF:2.000000,\nhttps://sc-u17-01.vix-content.net/seg-{i}.ts"
+            for i in range(12)
+        )
+        playlist = f"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n{seg_lines}\n#EXT-X-ENDLIST\n"
+        out_pcm = tmp_path / "conc_out.pcm"
+        await engine._sample_audio_pcm(playlist, "https://vixsrc.to", {}, "", position=2.0, duration=18.0, out_pcm=out_pcm)
+        assert max_seen <= 4
+        assert out_pcm.exists() and out_pcm.stat().st_size > 0
+
+    asyncio.run(_run())
+
+
+def test_get_retries_on_503_with_proxy_rotation(monkeypatch):
+    import asyncio
+    import httpx
+    from offset_engine import OffsetEngine
+
+    async def _run():
+        engine = OffsetEngine("socks5://127.0.0.1:9050,socks5://127.0.0.1:9051")
+        monkeypatch.setattr("offset_engine.valid_public_url", lambda u: True)
+
+        async def _pub(u):
+            return True
+
+        monkeypatch.setattr("offset_engine.resolves_publicly", _pub)
+
+        calls = []
+
+        class _FakeClient:
+            def __init__(self, proxy=None, **kw):
+                self._proxy = proxy
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def get(self, url, headers=None):
+                calls.append(self._proxy)
+                req = httpx.Request("GET", url)
+                if len(calls) < 3:
+                    return httpx.Response(503, request=req)
+                return httpx.Response(200, request=req, content=b"ok-seg")
+
+        monkeypatch.setattr("offset_engine.httpx.AsyncClient", _FakeClient)
+        resp = await engine._get("https://sc-u17-01.vix-content.net/audio/ita/seg.ts", {})
+        assert resp.status_code == 200
+        assert resp.content == b"ok-seg"
+        assert len(calls) == 3
+
+    asyncio.run(_run())
+
+
+

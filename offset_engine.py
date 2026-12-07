@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import math
 import os
 import re
@@ -26,6 +27,9 @@ SPEED_HYPOTHESES = (
     23.976 / 25.0,    # PAL -> NTSC
     25.0 / 23.976,    # NTSC -> PAL
 )
+
+_video_proxy_var: contextvars.ContextVar[str] = contextvars.ContextVar("_video_proxy_var", default="")
+_TRANSIENT_STATUSES = (429, 502, 503, 504)
 
 
 def envelope_log100(samples: np.ndarray, sr: int = 8000) -> np.ndarray:
@@ -207,16 +211,26 @@ class OffsetEngine:
 
     def _is_movy_request(self, url: str, headers: dict | None = None) -> bool:
         u = str(url).lower()
-        if any(k in u for k in ("wecollege", "goldenkite", "vividstone", "zenoak", "mildtrail", "movy.sx")):
+        if any(k in u for k in ("wecollege", "goldenkite", "vividstone", "zenoak", "mildtrail", "movy.sx", "racz.to", "vidy.st")):
             return True
         if headers:
             for k, v in headers.items():
-                if k.lower() in ("referer", "origin") and "movy.sx" in str(v).lower():
+                if k.lower() in ("referer", "origin") and any(d in str(v).lower() for d in ("movy.sx", "racz.to", "vidy.st")):
+                    return True
+        return False
+
+    def _is_cinejoy_request(self, url: str, headers: dict | None = None) -> bool:
+        u = str(url).lower()
+        if any(k in u for k in ("lightspeed.st", "wing.st", "cinejoy.pk")):
+            return True
+        if headers:
+            for k, v in headers.items():
+                if k.lower() in ("referer", "origin") and "cinejoy.pk" in str(v).lower():
                     return True
         return False
 
     def _needs_proxy(self, url: str) -> bool:
-        """Video CDNs (Vidfast, Cinejoy, Moon, etc.) don't block datacenter IPs and download 10x faster directly.
+        """Video CDNs (Vidfast, Moon, etc.) don't block datacenter IPs and download 10x faster directly.
         Vixsrc, Vidsrc, and Italian audio hosters use Cloudflare/geo-blocks and require Tor proxy rotation."""
         u = str(url).lower()
         if any(k in u for k in ("vixsrc", "vidsrc", "bravecastle", "sc-u11", "partite.cc", "storage/enc.key")):
@@ -228,44 +242,82 @@ class OffsetEngine:
             raise ValueError(f"media URL is not public HTTPS: {url}")
 
         is_movy = self._is_movy_request(url, headers)
+        is_cinejoy = self._is_cinejoy_request(url, headers)
+        is_lightspeed = "lightspeed.st" in str(url).lower()
+
         if is_movy:
-            proxy = self.warp_proxy or get_warp_proxy()
+            proxy = _video_proxy_var.get("") or self.warp_proxy or get_warp_proxy()
             req_headers = dict(headers or {})
             if not any(k.lower() == "referer" for k in req_headers):
-                req_headers["Referer"] = "https://www.movy.sx/"
+                req_headers["Referer"] = "https://www.racz.to/"
             if not any(k.lower() == "user-agent" for k in req_headers):
                 req_headers["User-Agent"] = MOVY_UA
+        elif is_cinejoy:
+            req_headers = dict(headers or {})
+            if not any(k.lower() == "origin" for k in req_headers):
+                req_headers["Origin"] = "https://cinejoy.pk"
+            if not any(k.lower() == "referer" for k in req_headers):
+                req_headers["Referer"] = "https://cinejoy.pk/"
+            if not any(k.lower() == "user-agent" for k in req_headers):
+                req_headers["User-Agent"] = MOVY_UA
+            proxy = (self.warp_proxy or get_warp_proxy()) if is_lightspeed else None
         else:
             use_proxy = self._needs_proxy(url) and bool(self.proxies)
             proxy = self._next_proxy() if use_proxy else None
             req_headers = headers
 
-        kwargs = {"timeout": 30.0, "follow_redirects": False}
-        if proxy:
-            kwargs["proxy"] = proxy
+        async def _send_with_proxy(target_proxy: str | None, timeout_s: float = 30.0) -> httpx.Response:
+            kw = {"timeout": timeout_s, "follow_redirects": False}
+            if target_proxy:
+                kw["proxy"] = target_proxy
+            async with httpx.AsyncClient(**kw) as client:
+                return await client.get(url, headers=req_headers)
 
         try:
-            async with httpx.AsyncClient(**kwargs) as client:
-                response = await client.get(url, headers=req_headers)
+            response = await _send_with_proxy(proxy, timeout_s=30.0)
         except Exception:
-            if not is_movy and not proxy and self.proxies:
+            if not is_movy and not proxy and is_cinejoy:
+                warp_p = self.warp_proxy or get_warp_proxy()
+                if warp_p:
+                    response = await _send_with_proxy(warp_p, timeout_s=30.0)
+                else:
+                    raise
+            elif not is_movy and not proxy and self.proxies:
                 proxy = self._next_proxy()
-                kwargs["proxy"] = proxy
-                async with httpx.AsyncClient(**kwargs) as client:
-                    response = await client.get(url, headers=req_headers)
+                response = await _send_with_proxy(proxy, timeout_s=30.0)
             else:
                 raise
 
-        if response.status_code == 403 and not is_movy and not proxy and self.proxies:
+        if response.status_code in (403, 404) and not is_movy and not proxy and is_cinejoy:
+            warp_p = self.warp_proxy or get_warp_proxy()
+            if warp_p:
+                response = await _send_with_proxy(warp_p, timeout_s=30.0)
+
+        if response.status_code == 403 and not is_movy and not is_cinejoy and self.proxies:
             for _ in range(len(self.proxies)):
                 try:
                     p = self._next_proxy()
-                    async with httpx.AsyncClient(proxy=p, timeout=20.0, follow_redirects=False) as client:
-                        r = await client.get(url, headers=req_headers)
-                        if r.status_code == 200:
-                            return r
+                    r = await _send_with_proxy(p, timeout_s=20.0)
+                    if r.status_code == 200:
+                        return r
+                    response = r
                 except Exception:
                     pass
+
+        if response.status_code in _TRANSIENT_STATUSES:
+            for attempt in range(3):
+                await asyncio.sleep(0.5 * (attempt + 1))
+                retry_proxy = proxy
+                if not is_movy and not is_cinejoy and self.proxies:
+                    retry_proxy = self._next_proxy()
+                try:
+                    r = await _send_with_proxy(retry_proxy, timeout_s=25.0)
+                    response = r
+                    if r.status_code not in _TRANSIENT_STATUSES:
+                        break
+                except Exception:
+                    if attempt == 2:
+                        raise
 
         if response.status_code in (301, 302, 307, 308):
             loc = response.headers.get("location", "")
@@ -324,8 +376,9 @@ class OffsetEngine:
                 continue
         return url
 
-    async def _media_start_time(self, url: str, headers: dict) -> float:
+    async def _media_start_time(self, url: str, headers: dict, proxy_override: str = "") -> float:
         """Read container video start_time via ffprobe on first segment."""
+        tok = _video_proxy_var.set(proxy_override) if proxy_override else None
         try:
             resp = await self._get(url, headers)
             match = re.search(r'#EXT-X-MAP:URI="([^"]+)"', resp.text)
@@ -358,6 +411,9 @@ class OffsetEngine:
                 return round(vals[0], 3) if vals else 0.0
         except Exception:
             return 0.0
+        finally:
+            if tok is not None:
+                _video_proxy_var.reset(tok)
 
     async def _download_entire_audio_pcm(self, playlist_text: str, base_url: str,
                                          headers: dict, key_b64: str, out_pcm: Path) -> float:
@@ -446,16 +502,19 @@ class OffsetEngine:
                 (tmp_path / "init.mp4").write_bytes(init_data)
                 lines.append('#EXT-X-MAP:URI="init.mp4"')
 
+            vid_sem = asyncio.Semaphore(4)
+
             async def _fetch_vseg(i: int, item: dict):
-                for attempt in range(3):
-                    try:
-                        data = (await self._get(item["url"], video_headers)).content
-                        (tmp_path / f"vseg-{i}{seg_ext}").write_bytes(data)
-                        return
-                    except Exception as e:
-                        if attempt == 2:
-                            raise
-                        await asyncio.sleep(0.5 * (attempt + 1))
+                async with vid_sem:
+                    for attempt in range(3):
+                        try:
+                            data = (await self._get(item["url"], video_headers)).content
+                            (tmp_path / f"vseg-{i}{seg_ext}").write_bytes(data)
+                            return
+                        except Exception as e:
+                            if attempt == 2:
+                                raise
+                            await asyncio.sleep(0.5 * (attempt + 1))
 
             await asyncio.gather(*[_fetch_vseg(i, it) for i, it in enumerate(selected)])
             for i, it in enumerate(selected):
@@ -509,16 +568,19 @@ class OffsetEngine:
                 iv_part = f",IV={key_iv}" if key_iv else ""
                 lines.append(f'#EXT-X-KEY:METHOD=AES-128,URI="enc.key"{iv_part}')
 
+            aud_sem = asyncio.Semaphore(4)
+
             async def _fetch_aseg(i: int, item: dict):
-                for attempt in range(3):
-                    try:
-                        data = (await self._get(item["url"], headers)).content
-                        (tmp_path / f"aseg-{i}{seg_ext}").write_bytes(data)
-                        return
-                    except Exception as e:
-                        if attempt == 2:
-                            raise
-                        await asyncio.sleep(0.5 * (attempt + 1))
+                async with aud_sem:
+                    for attempt in range(3):
+                        try:
+                            data = (await self._get(item["url"], headers)).content
+                            (tmp_path / f"aseg-{i}{seg_ext}").write_bytes(data)
+                            return
+                        except Exception as e:
+                            if attempt == 2:
+                                raise
+                            await asyncio.sleep(0.5 * (attempt + 1))
 
             await asyncio.gather(*[_fetch_aseg(i, it) for i, it in enumerate(selected)])
             for i, it in enumerate(selected):
@@ -556,6 +618,24 @@ class OffsetEngine:
         server = str(payload.get("server") or "").strip()
         video_url = str(payload.get("video_url") or "")
         video_headers = payload.get("video_headers") if isinstance(payload.get("video_headers"), dict) else {}
+        proxy_tok = _video_proxy_var.set(str(payload.get("video_proxy") or ""))
+        try:
+            return await self._measure_inner(
+                payload,
+                stage_callback=stage_callback,
+                media_key=media_key,
+                resolution=resolution,
+                provider=provider,
+                server=server,
+                video_url=video_url,
+                video_headers=video_headers,
+            )
+        finally:
+            _video_proxy_var.reset(proxy_tok)
+
+    async def _measure_inner(self, payload: dict, stage_callback, media_key: str,
+                             resolution: int, provider: str, server: str,
+                             video_url: str, video_headers: dict) -> dict:
         audio_tracks = payload.get("audio_tracks") or []
         audio_source = str(payload.get("audio_source") or "vixsrc").strip().lower()
 
@@ -592,6 +672,7 @@ class OffsetEngine:
         video_entries, _ = await self._video_entries(video_url, video_headers)
         video_duration = sum(item["duration"] for item in video_entries)
         light_video_url = await self._find_light_rendition(video_url, video_headers, video_duration)
+        sample_video_url = str(payload.get("video_audio_url") or "").strip() or light_video_url
         video_start_time = await self._media_start_time(light_video_url, video_headers)
 
         common = min(video_duration, audio_duration)
@@ -636,7 +717,7 @@ class OffsetEngine:
                 ref_pcm_path = work_path / f"anchor_a_{shift_count}.pcm"
 
                 try:
-                    await self._sample_video_pcm(light_video_url, video_headers, anchor_pos, anchor_sample_sec, cand_pcm_path)
+                    await self._sample_video_pcm(sample_video_url, video_headers, anchor_pos, anchor_sample_sec, cand_pcm_path)
                     cand_pcm = np.fromfile(cand_pcm_path, dtype=np.int16)
                     if self._is_silent(cand_pcm) and shift_count < 3:
                         anchor_pos += 30.0
@@ -705,7 +786,7 @@ class OffsetEngine:
                     a_center_path = work_path / f"center_a_{shift_c}.pcm"
 
                     try:
-                        await self._sample_video_pcm(light_video_url, video_headers, center_pos, center_dur, v_center_path)
+                        await self._sample_video_pcm(sample_video_url, video_headers, center_pos, center_dur, v_center_path)
                         v_center_pcm = np.fromfile(v_center_path, dtype=np.int16)
                         if self._is_silent(v_center_pcm) and shift_c < 2:
                             continue
@@ -817,7 +898,7 @@ class OffsetEngine:
                     ref_path = work_path / f"deep_a_{i}_{int(search_radius)}.pcm"
 
                     try:
-                        await self._sample_video_pcm(light_video_url, video_headers, v_pos, verify_sample_sec, cand_path)
+                        await self._sample_video_pcm(sample_video_url, video_headers, v_pos, verify_sample_sec, cand_path)
                         cand_pcm = np.fromfile(cand_path, dtype=np.int16)
                         if self._is_silent(cand_pcm):
                             break
@@ -945,7 +1026,7 @@ class OffsetEngine:
                         cand_p = work_path / f"bisect_{mid_pos:.1f}.pcm"
                         ref_p = work_path / f"bisect_a_{mid_pos:.1f}.pcm"
                         try:
-                            await self._sample_video_pcm(light_video_url, video_headers, mid_pos, 15.0, cand_p)
+                            await self._sample_video_pcm(sample_video_url, video_headers, mid_pos, 15.0, cand_p)
                             c_pcm = np.fromfile(cand_p, dtype=np.int16)
                             ref_win_start = max(0.0, mid_pos + o_left - 10.0)
                             ref_win_dur = 35.0

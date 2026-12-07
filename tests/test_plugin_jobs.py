@@ -235,3 +235,161 @@ def test_dualsync_vidcore_queue_and_placeholder():
         assert len(rends) >= 1
         assert rends[0]["resolution"] == 1080
 
+
+def test_execute_job_refreshes_cinejoy_stream(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    fresh = [{
+        "resolution": 2160,
+        "url": "https://lightspeed.st/hls/fresh/1/2160p/playlist.m3u8",
+        "headers": {"Origin": "https://cinejoy.pk", "Referer": "https://cinejoy.pk/"},
+        "server": "Light",
+    }]
+    monkeypatch.setattr(plugin_jobs, "extract_cinejoy_stream", AsyncMock(return_value=fresh))
+    monkeypatch.setattr(plugin_jobs, "resolve_vx_tracks", AsyncMock(return_value=[{"lang": "ita", "playlist": "https://vixsrc.to/a.m3u8"}]))
+
+    captured = {}
+
+    class FakeEngine:
+        async def measure(self, payload, stage_callback=None):
+            captured["payload"] = payload
+            return {"status": "ok", "offset": 0.1, "rate": 1.0, "video_start_time": 0.0, "audio_fingerprint": "afp"}
+
+        async def _media_start_time(self, url, headers):
+            return 0.0
+
+    monkeypatch.setattr(plugin_jobs, "_engine", FakeEngine())
+
+    job_key = "cinejoy_test_key_1"
+    with plugin_jobs._connect_db() as conn:
+        conn.execute(
+            """INSERT INTO plugin_jobs (
+                job_key, media_key, provider, server, audio_source, video_duration,
+                renditions, audio_tracks, status, requests, net_attempts, measure_attempts,
+                urls_updated_at, next_run_at, created_at, updated_at, expires_at, stage
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', 1, 0, 0, 0, 0, 0, 0, 9999999999, 'tier1')""",
+            (
+                job_key,
+                "movie:tt0816692:0:0",
+                "cinejoy",
+                "Light",
+                "vixsrc",
+                10140.0,
+                json.dumps([{"resolution": 2160, "url": "https://lightspeed.st/hls/stale/1/2160p/playlist.m3u8"}]),
+                json.dumps([]),
+            ),
+        )
+
+    reported = {}
+
+    async def fake_report(status=None, result=None, error=None, reports=None):
+        reported["status"] = status
+        reported["reports"] = reports
+
+    job = {
+        "job_key": job_key,
+        "media_key": "movie:tt0816692:0:0",
+        "provider": "cinejoy",
+        "server": "Light",
+        "audio_source": "vixsrc",
+        "video_duration": 10140.0,
+        "renditions": [{"resolution": 2160, "url": "https://lightspeed.st/hls/stale/1/2160p/playlist.m3u8"}],
+        "audio_tracks": [],
+    }
+    asyncio.run(plugin_jobs._execute_job(job, AsyncMock(), fake_report))
+    assert reported["status"] == "done"
+    assert len(reported["reports"]) == 1
+    assert captured["payload"]["video_url"] == "https://lightspeed.st/hls/fresh/1/2160p/playlist.m3u8"
+
+
+def test_execute_job_retries_movy_403_with_next_proxy(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    extract_calls = []
+
+    async def fake_extract(media_key, preferred_server=None, exclude_proxies=None):
+        excl = set(exclude_proxies or ())
+        extract_calls.append(excl)
+        if not excl:
+            return [{
+                "resolution": 1080,
+                "url": "https://moon.goldenkite.top/vd/bad/index.m3u8",
+                "headers": {"Referer": "https://www.racz.to/"},
+                "server": "miami",
+                "proxy": "socks5h://tor-1:9050",
+            }]
+        return [{
+            "resolution": 1080,
+            "url": "https://moon.goldenkite.top/vd/good/index.m3u8",
+            "headers": {"Referer": "https://www.racz.to/"},
+            "server": "boise",
+            "proxy": "socks5h://tor-2:9050",
+        }]
+
+    monkeypatch.setattr(plugin_jobs, "extract_movy_stream", fake_extract)
+    monkeypatch.setattr(plugin_jobs, "resolve_vx_tracks", AsyncMock(return_value=[{"lang": "ita", "playlist": "https://vixsrc.to/a.m3u8"}]))
+
+    measure_calls = []
+
+    class FakeEngine:
+        async def measure(self, payload, stage_callback=None):
+            measure_calls.append((payload["video_url"], payload.get("video_proxy")))
+            if "bad" in payload["video_url"]:
+                raise RuntimeError("Client error '403 Forbidden' for url 'https://moon.goldenkite.top/vd/bad/index.m3u8'")
+            return {"status": "ok", "offset": 0.5, "rate": 1.0, "video_start_time": 0.0, "audio_fingerprint": "afp"}
+
+        async def _media_start_time(self, url, headers, proxy_override=""):
+            return 0.0
+
+    monkeypatch.setattr(plugin_jobs, "_engine", FakeEngine())
+
+    job_key = "movy_403_retry_test_1"
+    with plugin_jobs._connect_db() as conn:
+        conn.execute(
+            """INSERT INTO plugin_jobs (
+                job_key, media_key, provider, server, audio_source, video_duration,
+                renditions, audio_tracks, status, requests, net_attempts, measure_attempts,
+                urls_updated_at, next_run_at, created_at, updated_at, expires_at, stage
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', 1, 0, 0, 0, 0, 0, 0, 9999999999, 'tier1')""",
+            (
+                job_key,
+                "movie:tt0758730:0:0",
+                "vidup",
+                "miami",
+                "vixsrc",
+                5625.04,
+                json.dumps([{"resolution": 1080, "url": "https://www.racz.to/"}]),
+                json.dumps([]),
+            ),
+        )
+
+    reported = {}
+
+    async def fake_report(status=None, result=None, error=None, reports=None):
+        reported["status"] = status
+        reported["error"] = error
+        reported["reports"] = reports
+
+    job = {
+        "job_key": job_key,
+        "media_key": "movie:tt0758730:0:0",
+        "provider": "vidup",
+        "server": "miami",
+        "audio_source": "vixsrc",
+        "video_duration": 5625.04,
+        "renditions": [{"resolution": 1080, "url": "https://www.racz.to/"}],
+        "audio_tracks": [],
+    }
+    asyncio.run(plugin_jobs._execute_job(job, AsyncMock(), fake_report))
+    assert reported["status"] == "done"
+    assert len(reported["reports"]) == 1
+    assert extract_calls == [set(), {"socks5h://tor-1:9050"}]
+    assert measure_calls == [
+        ("https://moon.goldenkite.top/vd/bad/index.m3u8", "socks5h://tor-1:9050"),
+        ("https://moon.goldenkite.top/vd/good/index.m3u8", "socks5h://tor-2:9050"),
+    ]
+
+
+

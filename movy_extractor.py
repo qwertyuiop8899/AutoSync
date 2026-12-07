@@ -15,7 +15,13 @@ from vx_extractor import TMDB_API_KEY, get_tmdb_id_for_imdb
 
 logger = logging.getLogger(__name__)
 
-MOVY_SITE = "https://www.movy.sx"
+MOVY_SITES = [
+    "https://www.racz.to/it",
+    "https://www.racz.to",
+    "https://www.movy.sx",
+    "https://movy.sx",
+]
+MOVY_SITE = "https://www.racz.to"
 DEFAULT_API_BASE = "https://api.wecollege.net"
 MOVY_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 SERVERS = ["miami", "boise", "phoenix", "atlanta", "orlando"]
@@ -56,12 +62,19 @@ def get_warp_proxy() -> str:
     return "socks5://127.0.0.1:1080"
 
 
+def get_fallback_proxies() -> list[str]:
+    """Read Tor/fallback SOCKS5 proxies from AUTOSYNC_PROXY."""
+    raw = os.getenv("AUTOSYNC_PROXY", "").strip()
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
 def movy_headers(site: str = MOVY_SITE) -> dict[str, str]:
+    origin = site.rstrip("/")
     return {
         "User-Agent": MOVY_UA,
         "Accept": "*/*",
-        "Origin": site,
-        "Referer": f"{site}/",
+        "Origin": origin,
+        "Referer": f"{origin}/",
     }
 
 
@@ -319,48 +332,77 @@ def decrypt(payload: str, seed: str, media_id: int) -> dict | None:
 # Movy API Operations
 # ---------------------------------------------------------------------------
 
-async def discover_api(client: httpx.AsyncClient, site: str = MOVY_SITE) -> str:
-    """Scan Movy site HTML for updated API endpoint."""
-    try:
-        resp = await client.get(f"{site}/", headers={"User-Agent": MOVY_UA, "Accept": "text/html"}, timeout=15.0)
-        if resp.status_code == 200:
+async def discover_movy_config(client: httpx.AsyncClient, sites: list[str] | None = None) -> tuple[str, str]:
+    """Scan Movy site/mirror HTML for an active (site_origin, api_base) pair."""
+    for candidate in (sites or MOVY_SITES):
+        try:
+            parsed = urllib.parse.urlparse(candidate)
+            target_url = candidate if parsed.path not in ("", "/") else f"{candidate.rstrip('/')}/"
+            resp = await client.get(target_url, headers={"User-Agent": MOVY_UA, "Accept": "text/html"}, timeout=10.0)
+            if resp.status_code != 200:
+                continue
             matches = re.findall(r"https://api\.[a-z0-9-]+(?:\.[a-z0-9-]+)+", resp.text, re.IGNORECASE)
-            for m in matches:
-                if not re.search(r"tmdb|themoviedb|google|cloudflare", m, re.IGNORECASE):
-                    return m.rstrip("/")
-    except Exception:
-        pass
-    return DEFAULT_API_BASE
+            apis = [m.rstrip("/") for m in matches if not re.search(r"tmdb|themoviedb|google|cloudflare", m, re.IGNORECASE)]
+            if apis:
+                final_parsed = urllib.parse.urlparse(str(resp.url or candidate))
+                origin = f"{final_parsed.scheme}://{final_parsed.netloc}" if final_parsed.netloc else MOVY_SITE
+                return origin, apis[0]
+        except Exception as e:
+            logger.debug(f"discover_movy_config failed on {candidate}: {e}")
+    return MOVY_SITE, DEFAULT_API_BASE
 
 
-async def get_seed(client: httpx.AsyncClient, media_id: int, api_base: str = DEFAULT_API_BASE) -> str | None:
-    """Fetch Movy session seed for media_id."""
-    headers = movy_headers()
+async def discover_api(client: httpx.AsyncClient, site: str | None = None) -> str:
+    """Scan Movy site HTML for updated API endpoint."""
+    sites = [site] if site else None
+    _, api = await discover_movy_config(client, sites=sites)
+    return api
+
+
+async def get_seed_and_config(
+    client: httpx.AsyncClient,
+    media_id: int,
+    api_base: str = DEFAULT_API_BASE,
+    site: str = MOVY_SITE,
+) -> tuple[str | None, str, str]:
+    """Fetch Movy session seed and resolve working (seed, api_base, site)."""
+    headers = movy_headers(site)
     url = f"{api_base}/seed?mediaId={media_id}"
+    rate_limited = False
     try:
         resp = await client.get(url, headers=headers, timeout=15.0)
         if resp.status_code == 200:
             data = resp.json()
             seed = str(data.get("seed") or "").strip()
             if seed:
-                return seed
+                return seed, api_base, site
+        elif resp.status_code == 429:
+            rate_limited = True
+            logger.warning(f"Movy seed rate limited (429) on {url}")
     except Exception as e:
         logger.warning(f"Failed getting seed from {url}: {e}")
 
-    # Fallback to discoverApi
-    discovered = await discover_api(client)
-    if discovered and discovered != api_base:
-        try:
-            resp = await client.get(f"{discovered}/seed?mediaId={media_id}", headers=headers, timeout=15.0)
-            if resp.status_code == 200:
-                data = resp.json()
-                seed = str(data.get("seed") or "").strip()
-                if seed:
-                    return seed
-        except Exception:
-            pass
+    if not rate_limited:
+        discovered_site, discovered_api = await discover_movy_config(client)
+        if discovered_api and (discovered_api != api_base or discovered_site != site):
+            try:
+                disc_headers = movy_headers(discovered_site)
+                resp = await client.get(f"{discovered_api}/seed?mediaId={media_id}", headers=disc_headers, timeout=15.0)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    seed = str(data.get("seed") or "").strip()
+                    if seed:
+                        return seed, discovered_api, discovered_site
+            except Exception:
+                pass
 
-    return None
+    return None, api_base, site
+
+
+async def get_seed(client: httpx.AsyncClient, media_id: int, api_base: str = DEFAULT_API_BASE) -> str | None:
+    """Fetch Movy session seed for media_id."""
+    seed, _, _ = await get_seed_and_config(client, media_id, api_base=api_base)
+    return seed
 
 
 async def fetch_sources(
@@ -375,9 +417,10 @@ async def fetch_sources(
     title: str = "",
     year: str = "",
     api_base: str = DEFAULT_API_BASE,
+    site: str = MOVY_SITE,
 ) -> str | None:
     """Query server sources endpoint for encrypted media stream."""
-    headers = movy_headers()
+    headers = movy_headers(site)
     params = {
         "title": title,
         "mediaType": "movie" if is_movie else "tv",
@@ -461,92 +504,106 @@ async def extract_movy_stream(
     media_key: str,
     preferred_server: str | None = None,
     warp_proxy: str | None = None,
+    exclude_proxies: set[str] | None = None,
 ) -> list[dict]:
     """
-    Autonomously extract fresh Movy stream renditions via WARP proxy.
+    Autonomously extract fresh Movy stream renditions via WARP (or AUTOSYNC_PROXY fallback on 429/errors).
     Returns list of rendition dicts:
-    [{"resolution": quality, "url": stream_url, "headers": headers, "server": server}, ...]
+    [{"resolution": quality, "url": stream_url, "headers": headers, "server": server, ...}, ...]
     """
-    proxy = warp_proxy or get_warp_proxy()
+    if warp_proxy:
+        proxy_candidates = [warp_proxy]
+    else:
+        raw_candidates = [get_warp_proxy(), *get_fallback_proxies()]
+        excluded = exclude_proxies or set()
+        proxy_candidates = list(dict.fromkeys(p for p in raw_candidates if p and p not in excluded))
+        if not proxy_candidates:
+            proxy_candidates = list(dict.fromkeys(p for p in raw_candidates if p))
+
     is_movie, tmdb_id, imdb_id, season, episode, title, year = await parse_media_key(media_key)
 
-    headers = movy_headers()
-    async with httpx.AsyncClient(proxy=proxy, timeout=20.0, follow_redirects=True) as client:
-        seed = await get_seed(client, tmdb_id)
-        if not seed:
-            raise RuntimeError(f"Could not retrieve Movy seed for tmdb_id={tmdb_id}")
+    servers_to_try = list(SERVERS)
+    if preferred_server:
+        pref = preferred_server.strip().lower()
+        if pref in servers_to_try:
+            servers_to_try.remove(pref)
+            servers_to_try.insert(0, pref)
+        else:
+            servers_to_try.insert(0, pref)
 
-        servers_to_try = list(SERVERS)
-        if preferred_server:
-            pref = preferred_server.strip().lower()
-            if pref in servers_to_try:
-                servers_to_try.remove(pref)
-                servers_to_try.insert(0, pref)
-            else:
-                servers_to_try.insert(0, pref)
-
-        sources = []
-        have_qualities = set()
-
-        for server in servers_to_try:
-            if 2160 in have_qualities and 1080 in have_qualities:
-                break
-
-            payload = await fetch_sources(
-                client=client,
-                server=server,
-                media_id=tmdb_id,
-                season=season,
-                episode=episode,
-                seed=seed,
-                is_movie=is_movie,
-                imdb_id=imdb_id,
-                title=title,
-                year=year,
-            )
-            if not payload:
+    last_err = None
+    for proxy_idx, proxy in enumerate(proxy_candidates):
+        async with httpx.AsyncClient(proxy=proxy, timeout=20.0, follow_redirects=True) as client:
+            seed, active_api, active_site = await get_seed_and_config(client, tmdb_id)
+            if not seed:
+                last_err = f"Could not retrieve Movy seed for tmdb_id={tmdb_id} via {proxy}"
                 continue
 
-            data = decrypt(payload, seed, tmdb_id)
-            if not data or not data.get("sources"):
-                continue
+            headers = movy_headers(active_site)
+            sources = []
+            have_qualities = set()
 
-            server_sources = []
-            for node in data.get("sources", []):
-                raw_url = str(node.get("url") or "").strip()
-                if not raw_url or ".m3u8" not in raw_url.lower():
-                    continue
-                q = quality_of(str(node.get("quality") or ""))
-                if not q or q not in QUALITIES or q in have_qualities:
-                    continue
-
-                resolved = await resolve_video(client, raw_url, q, headers)
-                if not resolved:
-                    continue
-
-                stream_url, resolved_q = resolved
-                if resolved_q in have_qualities:
-                    continue
-
-                have_qualities.add(resolved_q)
-                server_sources.append({
-                    "resolution": resolved_q,
-                    "url": stream_url,
-                    "headers": {
-                        "User-Agent": MOVY_UA,
-                        "Origin": MOVY_SITE,
-                        "Referer": f"{MOVY_SITE}/",
-                    },
-                    "server": server,
-                })
-
-            if server_sources:
-                sources.extend(server_sources)
-                if any(s["resolution"] >= 1080 for s in server_sources):
+            for server in servers_to_try:
+                if 2160 in have_qualities and 1080 in have_qualities:
                     break
 
-        if not sources:
-            raise RuntimeError(f"No working Movy streams found for {media_key} across servers {servers_to_try}")
+                payload = await fetch_sources(
+                    client=client,
+                    server=server,
+                    media_id=tmdb_id,
+                    season=season,
+                    episode=episode,
+                    seed=seed,
+                    is_movie=is_movie,
+                    imdb_id=imdb_id,
+                    title=title,
+                    year=year,
+                    api_base=active_api,
+                    site=active_site,
+                )
+                if not payload:
+                    continue
 
-        sources.sort(key=lambda s: s["resolution"], reverse=True)
-        return sources
+                data = decrypt(payload, seed, tmdb_id)
+                if not data or not data.get("sources"):
+                    continue
+
+                server_sources = []
+                for node in data.get("sources", []):
+                    raw_url = str(node.get("url") or "").strip()
+                    if not raw_url or ".m3u8" not in raw_url.lower():
+                        continue
+                    q = quality_of(str(node.get("quality") or ""))
+                    if not q or q not in QUALITIES or q in have_qualities:
+                        continue
+
+                    resolved = await resolve_video(client, raw_url, q, headers)
+                    if not resolved:
+                        continue
+
+                    stream_url, resolved_q = resolved
+                    if resolved_q in have_qualities:
+                        continue
+
+                    have_qualities.add(resolved_q)
+                    item = {
+                        "resolution": resolved_q,
+                        "url": stream_url,
+                        "headers": headers,
+                        "server": server,
+                    }
+                    if proxy_idx > 0 or bool(exclude_proxies):
+                        item["proxy"] = proxy
+                    server_sources.append(item)
+
+                if server_sources:
+                    sources.extend(server_sources)
+                    if any(s["resolution"] >= 1080 for s in server_sources):
+                        break
+
+            if sources:
+                sources.sort(key=lambda s: s["resolution"], reverse=True)
+                return sources
+            last_err = f"No working Movy streams found for {media_key} via {proxy}"
+
+    raise RuntimeError(last_err or f"No working Movy streams found for {media_key} across servers {servers_to_try}")
